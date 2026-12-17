@@ -195,7 +195,7 @@ impl<F: Fn(u32)> Upcall<OneId<DRIVER_NUM, 0>> for EcdsaListener<F> {
 // -------------
 // DRIVER NUMBER
 // -------------
-const DRIVER_NUM: u32 = 0x40008;
+const DRIVER_NUM: u32 = 0x40007;
 
 // ---------------
 // COMMAND NUMBERS
