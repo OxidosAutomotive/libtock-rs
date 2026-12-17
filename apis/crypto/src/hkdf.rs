@@ -1,192 +1,178 @@
-use core::{cell::Cell, marker::PhantomData};
-use libtock_platform::{
-    share, subscribe::OneId, AllowRo, AllowRw, DefaultConfig, ErrorCode, Subscribe, Syscalls,
-    Upcall,
-};
+//! HMAC-based Extract-and-Expand Key Derivation Function (HKDF), as specified
+//! in [IETF RFC 5869].
+//! # Algorithm
+//!
+//! HKDF is specified in [IETF RFC 5869], section 2.
+//!
+//! ## Step 1: Extract (section 2.2)
+//!
+//! HKDF-Extract(salt, IKM) -> PRK
+//!    Options:
+//!       - Hash = a hash function; HashLen denotes the length of the hash function output in octets
+//!
+//!    Inputs:
+//!       - salt = optional salt value (a non-secret random value); if not provided, it is set to a string of HashLen zeros.
+//!       - IKM = input keying material
+//!    Output:
+//!       - PRK = a pseudorandom key (of HashLen octets)
+//!
+//!    The output PRK is calculated as follows:
+//!    PRK = HMAC-Hash(salt, IKM)
+//!
+//! ## Step 2: Expand (section 2.3)
+//!
+//! HKDF-Expand(PRK, info, L) -> OKM
+//!
+//!    Options:
+//!       - Hash = a hash function; HashLen denotes the length of the hash function output in octets
+//!
+//!    Inputs:
+//!       - PRK = a pseudorandom key of at least HashLen octets (usually, the output from the extract step)
+//!       - info = optional context and application specific information (can be a zero-length string)
+//!       - L = length of output keying material in octets (<= 255*HashLen)
+//!
+//!    Output:
+//!      - OKM = output keying material (of L octets)
+//!
+//!      The output OKM is calculated as follows:
+//!
+//!      N = ceil(L/HashLen)
+//!      T = T(1) | T(2) | T(3) | ... | T(N)
+//!      OKM = first L octets of T
+//!
+//!      where:
+//!          - T(0) = empty string (zero length)
+//!          - T(1) = HMAC-Hash(PRK, T(0) | info | 0x01)
+//!          - T(2) = HMAC-Hash(PRK, T(1) | info | 0x02)
+//!          - T(3) = HMAC-Hash(PRK, T(2) | info | 0x03)
+//!           ...
+//!
+//!          (where the constant concatenated to the end of each T(n) is a
+//!           single octet.)
+//!
+//!
+//! [IETF RFC 5869]: https://www.rfc-editor.org/info/rfc5869/
 
-use crate::DigestAlgorithm;
+use core::marker::PhantomData;
+use core::sync::atomic::{compiler_fence, Ordering};
+
+use libtock_platform::{ErrorCode, Syscalls};
+
+use crate::{hash::Hash, hmac::Hmac, DigestAlgorithm};
+
+/// Largest digest length among the supported algorithms (SHA-512).
+const MAX_DIGEST_LEN: usize = 64;
+
+/// Maximum length of the `info` input (upper-bounded).
+pub const MAX_INFO_LEN: usize = 64;
 
 pub struct Hkdf<S: Syscalls>(PhantomData<S>);
 
 impl<S: Syscalls> Hkdf<S> {
-    /// Check if the Hash kernel driver exists
+    /// Check if the HMAC kernel driver, which HKDF is built upon, exists.
     pub fn exists() -> Result<(), ErrorCode> {
-        S::command(DRIVER_NUM, cmd::EXISTS, 0, 0).to_result()
+        Hmac::<S>::exists()
     }
 
-    pub fn allow_ikm_buffer<'share>(
-        buf: &'share [u8],
-        allow_ro: share::Handle<AllowRo<'share, S, DRIVER_NUM, { ro_allow::IKM_BUF }>>,
+    /// HKDF-Extract
+    pub fn extract<A: DigestAlgorithm>(
+        ikm: &[u8],
+        salt: Option<&[u8]>,
+    ) -> Result<A::Output, ErrorCode> {
+        let zero_salt = A::ZEROED;
+        let salt = match salt {
+            Some(salt) if !salt.is_empty() => salt,
+            _ => zero_salt.as_ref(),
+        };
+        hmac::<S, A>(salt, ikm)
+    }
+
+    /// HKDF-Expand
+    pub fn expand<A: DigestAlgorithm>(
+        prk: &[u8],
+        info: Option<&[u8]>,
+        okm: &mut [u8],
     ) -> Result<(), ErrorCode> {
-        S::allow_ro::<DefaultConfig, DRIVER_NUM, { ro_allow::IKM_BUF }>(allow_ro, buf)
+        let info = info.unwrap_or(&[]);
+
+        if A::DIGEST_LEN > MAX_DIGEST_LEN {
+            return Err(ErrorCode::NoSupport);
+        }
+        if prk.len() < A::DIGEST_LEN {
+            return Err(ErrorCode::Invalid);
+        }
+        if okm.len() > 255 * A::DIGEST_LEN || info.len() > MAX_INFO_LEN {
+            return Err(ErrorCode::Size);
+        }
+
+        // Holds `T(i - 1) | info | i`. `T(i)` can be secret, so the scratch
+        // buffers are wiped on every return path.
+        let mut block = [0u8; MAX_DIGEST_LEN + MAX_INFO_LEN + 1];
+        let mut t = A::ZEROED;
+
+        let result = (|| {
+            // T(0) is the empty string
+            let mut t_len = 0;
+            for (i, chunk) in okm.chunks_mut(A::DIGEST_LEN).enumerate() {
+                // `i + 1 <= 255` because of the restriction set above
+                let counter = (i + 1) as u8;
+                let info_end = t_len + info.len();
+
+                block[..t_len].copy_from_slice(&t.as_ref()[..t_len]);
+                block[t_len..info_end].copy_from_slice(info);
+                block[info_end] = counter;
+
+                t = hmac::<S, A>(prk, &block[..=info_end])?;
+                t_len = A::DIGEST_LEN;
+
+                chunk.copy_from_slice(&t.as_ref()[..chunk.len()]);
+            }
+            Ok(())
+        })();
+
+        wipe(&mut block);
+        wipe(t.as_mut());
+        result
     }
 
-    pub fn unallow_ikm_buffer() {
-        S::unallow_ro(DRIVER_NUM, ro_allow::IKM_BUF)
-    }
-
-    pub fn allow_salt_buffer<'share>(
-        buf: &'share [u8],
-        allow_ro: share::Handle<AllowRo<'share, S, DRIVER_NUM, { ro_allow::SALT_BUF }>>,
-    ) -> Result<(), ErrorCode> {
-        S::allow_ro::<DefaultConfig, DRIVER_NUM, { ro_allow::SALT_BUF }>(allow_ro, buf)
-    }
-
-    pub fn unallow_salt_buffer() {
-        S::unallow_ro(DRIVER_NUM, ro_allow::IKM_BUF)
-    }
-
-    pub fn allow_info_buffer<'share>(
-        buf: &'share [u8],
-        allow_ro: share::Handle<AllowRo<'share, S, DRIVER_NUM, { ro_allow::INFO_BUF }>>,
-    ) -> Result<(), ErrorCode> {
-        S::allow_ro::<DefaultConfig, DRIVER_NUM, { ro_allow::INFO_BUF }>(allow_ro, buf)
-    }
-
-    pub fn unallow_info_buffer() {
-        S::unallow_ro(DRIVER_NUM, ro_allow::IKM_BUF)
-    }
-
-    pub fn allow_prk_buffer<'share, A: DigestAlgorithm>(
-        buf: &'share mut A::Output,
-        allow_rw: share::Handle<AllowRw<'share, S, DRIVER_NUM, { rw_allow::PRK_BUF }>>,
-    ) -> Result<(), ErrorCode> {
-        S::allow_rw::<DefaultConfig, DRIVER_NUM, { rw_allow::PRK_BUF }>(allow_rw, buf.as_mut())
-    }
-
-    pub fn unallow_prk_buffer() {
-        S::unallow_rw(DRIVER_NUM, rw_allow::PRK_BUF)
-    }
-
-    pub fn allow_okm_buffer<'share>(
-        buf: &'share mut [u8],
-        allow_rw: share::Handle<AllowRw<'share, S, DRIVER_NUM, { rw_allow::OKM_BUF }>>,
-    ) -> Result<(), ErrorCode> {
-        S::allow_rw::<DefaultConfig, DRIVER_NUM, { rw_allow::OKM_BUF }>(allow_rw, buf)
-    }
-
-    pub fn unallow_okm_buffer() {
-        S::unallow_rw(DRIVER_NUM, rw_allow::OKM_BUF)
-    }
-
-    /// Register an Rng listener to be called when an upcall is serviced
-    /// Must be used in conjunction with the `share::scope` function
-    pub fn register_listener<'share, F: Fn(u32)>(
-        listener: &'share HkdfListener<F>,
-        subscribe: share::Handle<Subscribe<'share, S, DRIVER_NUM, { subscribe::DONE }>>,
-    ) -> Result<(), ErrorCode> {
-        S::subscribe::<_, _, DefaultConfig, DRIVER_NUM, { subscribe::DONE }>(subscribe, listener)
-    }
-
-    pub fn unregister_listener() {
-        S::unsubscribe(DRIVER_NUM, subscribe::DONE)
-    }
-
-    /// Users must first share buffer slices with the kernel and register a Hash listener
-    pub fn compute_async<A: DigestAlgorithm>() -> Result<(), ErrorCode> {
-        S::command(DRIVER_NUM, cmd::COMPUTE, A::COMMAND_NUM, 0).to_result()
-    }
-
+    /// Computes HKDF and returns `LEN` bytes of output
+    /// keying material.
     pub fn compute_sync<A: DigestAlgorithm, const LEN: usize>(
-        ikm_buf: &[u8],
-        salt_buf: Option<&[u8]>,
-        info_buf: Option<&[u8]>,
+        ikm: &[u8],
+        salt: Option<&[u8]>,
+        info: Option<&[u8]>,
     ) -> Result<[u8; LEN], ErrorCode> {
-        let status: Cell<Option<(u32,)>> = Cell::new(None);
-        let mut okm_buf = [0u8; LEN];
-        let mut prk_buf = A::ZEROED;
-        share::scope::<
-            (
-                AllowRo<S, DRIVER_NUM, { ro_allow::IKM_BUF }>,
-                AllowRo<S, DRIVER_NUM, { ro_allow::SALT_BUF }>,
-                AllowRo<S, DRIVER_NUM, { ro_allow::INFO_BUF }>,
-                AllowRw<S, DRIVER_NUM, { rw_allow::PRK_BUF }>,
-                AllowRw<S, DRIVER_NUM, { rw_allow::OKM_BUF }>,
-                Subscribe<S, DRIVER_NUM, { subscribe::DONE }>,
-            ),
-            _,
-            _,
-        >(|handle| {
-            let (allow_ro_ikm, allow_ro_salt, allow_ro_info, allow_rw_prk, allow_rw_okm, subscribe) =
-                handle.split();
+        let mut prk = Self::extract::<A>(ikm, salt)?;
+        let mut okm = [0u8; LEN];
 
-            Self::allow_ikm_buffer(ikm_buf, allow_ro_ikm)?;
-            Self::allow_prk_buffer::<A>(&mut prk_buf, allow_rw_prk)?;
-            Self::allow_okm_buffer(&mut okm_buf, allow_rw_okm)?;
+        let result = Self::expand::<A>(prk.as_ref(), info, &mut okm);
+        wipe(prk.as_mut());
 
-            if let Some(buf) = salt_buf {
-                Self::allow_salt_buffer(buf, allow_ro_salt)?;
-            };
-
-            if let Some(buf) = info_buf {
-                Self::allow_info_buffer(buf, allow_ro_info)?;
+        match result {
+            Ok(()) => Ok(okm),
+            Err(e) => {
+                wipe(&mut okm);
+                Err(e)
             }
-
-            // Subscribe for an upcall with the kernel
-            S::subscribe::<_, _, DefaultConfig, DRIVER_NUM, { subscribe::DONE }>(
-                subscribe, &status,
-            )?;
-
-            // Send the command to the kernel driver to fill the allowed_readwrite buffer
-            S::command(DRIVER_NUM, cmd::COMPUTE, A::COMMAND_NUM, 0).to_result::<(), ErrorCode>()?;
-
-            // Wait for a callback to happen
-            while status.get().is_none() {
-                S::yield_wait();
-            }
-
-            match status.get() {
-                Some((0,)) => Ok(()),
-                _ => Err(ErrorCode::Fail),
-            }
-        })?;
-        Ok(okm_buf)
+        }
     }
 }
 
-/// The provided listener to be called.
-pub struct HkdfListener<F: Fn(u32)>(pub F);
-
-impl<F: Fn(u32)> Upcall<OneId<DRIVER_NUM, 0>> for HkdfListener<F> {
-    fn upcall(&self, arg0: u32, _: u32, _: u32) {
-        (self.0)(arg0)
+/// Computes `HMAC-Hash(key, input)` with keys of any size
+fn hmac<S: Syscalls, A: DigestAlgorithm>(key: &[u8], input: &[u8]) -> Result<A::Output, ErrorCode> {
+    if key.len() > A::BLOCK_LEN {
+        let mut hashed_key = Hash::<S>::compute_sync::<A>(key)?;
+        let result = Hmac::<S>::compute_sync::<A>(input, hashed_key.as_ref());
+        wipe(hashed_key.as_mut());
+        result
+    } else {
+        Hmac::<S>::compute_sync::<A>(input, key)
     }
 }
 
-// -------------
-// DRIVER NUMBER
-// -------------
-const DRIVER_NUM: u32 = 0x40007;
-
-// ---------------
-// COMMAND NUMBERS
-// ---------------
-mod cmd {
-    pub const EXISTS: u32 = 0;
-    pub const COMPUTE: u32 = 1;
-}
-// ---------------
-// READ-ONLY BUFFER NUMBERS
-// ---------------
-mod ro_allow {
-    pub const SALT_BUF: u32 = 0;
-    /// Input Keying Material
-    pub const IKM_BUF: u32 = 1;
-    /// Info
-    pub const INFO_BUF: u32 = 2;
-}
-
-// ---------------
-// READ-WRITE BUFFER NUMBERS
-// ---------------
-mod rw_allow {
-    pub const PRK_BUF: u32 = 0;
-    pub const OKM_BUF: u32 = 1;
-}
-
-// ---------------
-// UPCALL NUMBERS
-// ---------------
-mod subscribe {
-    pub const DONE: u32 = 0;
+fn wipe(buf: &mut [u8]) {
+    for byte in buf.iter_mut() {
+        unsafe { core::ptr::write_volatile(byte, 0) };
+    }
+    compiler_fence(Ordering::SeqCst);
 }
